@@ -1,6 +1,7 @@
 import asyncio
 import html
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import random
 import sqlite3
@@ -13,6 +14,7 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     CallbackQuery,
+    ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -22,13 +24,48 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 # --- НАСТРОЙКИ ПО УМОЛЧАНИЮ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬТЕ_ВАШ_ТОКЕН_ОТ_BOTFATHER")
-DB_PATH = "reading_club.db"
+DB_PATH = os.getenv("DB_PATH", "reading_club.db")
+LOG_FILE = os.getenv("LOG_FILE", "bot.log")
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+
 DEFAULT_UTC_OFFSET = 5       # UTC+5
 DEFAULT_DEADLINE_HOUR = 0    # 00:00
 DEFAULT_DEADLINE_MINUTE = 0
 DEFAULT_REMIND_HOURS = 2     # за 2 часа до дедлайна
 
-logging.basicConfig(level=logging.INFO)
+
+# --- НАСТРОЙКА ЛОГИРОВАНИЯ ---
+def setup_logging() -> logging.Logger:
+    level = getattr(logging, LOG_LEVEL, logging.INFO)
+    formatter = logging.Formatter(
+        fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+
+    file_handler = RotatingFileHandler(
+        LOG_FILE,
+        maxBytes=5 * 1024 * 1024,  # 5 МБ на файл
+        backupCount=3,             # хранить до 3 старых файлов (bot.log.1 .. .3)
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(level)
+    root_logger.handlers.clear()
+    root_logger.addHandler(console_handler)
+    root_logger.addHandler(file_handler)
+
+    # Убираем ежеминутный служебный спам от планировщика
+    logging.getLogger("apscheduler").setLevel(logging.WARNING)
+
+    return logging.getLogger("reading_club_bot")
+
+
+logger = setup_logging()
 
 # --- ФРАЗЫ ДЛЯ ПОДДЕРЖКИ ---
 CHECKIN_PHRASES = [
@@ -60,6 +97,7 @@ def ensure_column(conn: sqlite3.Connection, table: str, column: str, col_type: s
     cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     if column not in cols:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+        logger.info("DB migration: добавлена колонка %s.%s (%s)", table, column, col_type)
 
 
 def init_db():
@@ -99,11 +137,14 @@ def init_db():
         # Автомиграция для уже существующей БД
         ensure_column(conn, "members", "last_page", "INTEGER")
         ensure_column(conn, "checkins", "page", "INTEGER")
+    logger.info("База данных инициализирована: %s", DB_PATH)
 
 
 def ensure_chat(chat_id: int):
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("INSERT OR IGNORE INTO chats (chat_id) VALUES (?)", (chat_id,))
+        cur = conn.execute("INSERT OR IGNORE INTO chats (chat_id) VALUES (?)", (chat_id,))
+        if cur.rowcount > 0:
+            logger.info("Зарегистрирован новый чат: chat_id=%s", chat_id)
 
 
 def get_chat_settings(chat_id: int) -> dict:
@@ -195,8 +236,23 @@ def get_day_progress(chat_id: int, round_key: str):
 dp = Dispatcher()
 
 
+@dp.error()
+async def on_error(event: ErrorEvent):
+    logger.exception(
+        "Необработанная ошибка при обработке update_id=%s",
+        getattr(event.update, "update_id", None),
+        exc_info=event.exception,
+    )
+
+
 @dp.message(Command("start", "help"))
 async def cmd_help(message: Message):
+    logger.info(
+        "Команда /help | chat_id=%s | user_id=%s (%s)",
+        message.chat.id,
+        message.from_user.id,
+        message.from_user.full_name,
+    )
     await message.answer(
         "📖 <b>Читательский клуб — справка по боту</b>\n\n"
         "Каждый день читаем по 10 минут и играем командный матч против лени:\n"
@@ -236,6 +292,7 @@ async def cmd_join(message: Message):
             """,
             (chat_id, user.id, user.full_name),
         )
+    logger.info("Участник вступил в клуб | chat_id=%s | user_id=%s (%s)", chat_id, user.id, user.full_name)
     await message.answer(
         f"✅ {mention(user.id, user.full_name)} теперь в составе читательского клуба!",
         reply_markup=read_keyboard(),
@@ -244,13 +301,16 @@ async def cmd_join(message: Message):
 
 @dp.message(Command("leave"))
 async def cmd_leave(message: Message):
+    chat_id = message.chat.id
+    user = message.from_user
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             "DELETE FROM members WHERE chat_id = ? AND user_id = ?",
-            (message.chat.id, message.from_user.id),
+            (chat_id, user.id),
         )
+    logger.info("Участник вышел из клуба | chat_id=%s | user_id=%s (%s)", chat_id, user.id, user.full_name)
     await message.answer(
-        f"👋 {mention(message.from_user.id, message.from_user.full_name)} вышел(а) из ежедневного зачёта."
+        f"👋 {mention(user.id, user.full_name)} вышел(а) из ежедневного зачёта."
     )
 
 
@@ -289,6 +349,13 @@ async def cmd_freeze(message: Message, command: CommandObject):
             (frozen_until, chat_id, user.id),
         )
 
+    logger.info(
+        "Заморозка | chat_id=%s | user_id=%s (%s) | frozen_until=%s",
+        chat_id,
+        user.id,
+        user.full_name,
+        frozen_until,
+    )
     await message.answer(
         f"❄️ {mention(user.id, user.full_name)} заморозил(а) участие {info}. Команду это не подведёт!"
     )
@@ -303,6 +370,7 @@ async def cmd_unfreeze(message: Message):
             "UPDATE members SET frozen_until = NULL WHERE chat_id = ? AND user_id = ?",
             (chat_id, user.id),
         )
+    logger.info("Разморозка | chat_id=%s | user_id=%s (%s)", chat_id, user.id, user.full_name)
     await message.answer(
         f"🔥 {mention(user.id, user.full_name)} снова в строю! Удачного чтения!",
         reply_markup=read_keyboard(),
@@ -330,6 +398,12 @@ async def process_checkin(
                 "UPDATE members SET frozen_until = NULL WHERE chat_id = ? AND user_id = ?",
                 (chat_id, user_id),
             )
+            logger.info(
+                "Авторазморозка при отметке | chat_id=%s | user_id=%s (%s)",
+                chat_id,
+                user_id,
+                full_name,
+            )
 
         already = conn.execute(
             "SELECT 1 FROM checkins WHERE chat_id = ? AND user_id = ? AND check_date = ?",
@@ -345,6 +419,14 @@ async def process_checkin(
                 conn.execute(
                     "UPDATE members SET last_page = ? WHERE chat_id = ? AND user_id = ?",
                     (page, chat_id, user_id),
+                )
+                logger.info(
+                    "Обновлена закладка | chat_id=%s | round=%s | user_id=%s (%s) | page=%s",
+                    chat_id,
+                    round_key,
+                    user_id,
+                    full_name,
+                    page,
                 )
                 return f"🔖 {mention(user_id, full_name)}, обновил(а) закладку: <b>стр. {page}</b>"
             return (
@@ -366,6 +448,17 @@ async def process_checkin(
     total = len(done) + len(pending)
     praise = random.choice(CHECKIN_PHRASES)
     page_note = f" (стр. <b>{page}</b>)" if page is not None else ""
+
+    logger.info(
+        "Отметка о чтении | chat_id=%s | round=%s | user_id=%s (%s) | page=%s | progress=%s/%s",
+        chat_id,
+        round_key,
+        user_id,
+        full_name,
+        page,
+        len(done),
+        total,
+    )
 
     if not pending:
         return (
@@ -484,6 +577,12 @@ async def cmd_set_tz(message: Message, command: CommandObject):
     ensure_chat(message.chat.id)
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("UPDATE chats SET utc_offset = ? WHERE chat_id = ?", (offset, message.chat.id))
+    logger.info(
+        "Изменён часовой пояс | chat_id=%s | by user_id=%s | utc=%s",
+        message.chat.id,
+        message.from_user.id,
+        format_utc(offset),
+    )
     await message.answer(f"🌍 Часовой пояс обновлён: <b>{format_utc(offset)}</b>")
 
 
@@ -507,6 +606,13 @@ async def cmd_set_deadline(message: Message, command: CommandObject):
             "UPDATE chats SET deadline_hour = ?, deadline_minute = ? WHERE chat_id = ?",
             (hour, minute, message.chat.id),
         )
+    logger.info(
+        "Изменён дедлайн | chat_id=%s | by user_id=%s | deadline=%02d:%02d",
+        message.chat.id,
+        message.from_user.id,
+        hour,
+        minute,
+    )
     await message.answer(f"⏰ Новый дедлайн установлен на <b>{hour:02d}:{minute:02d}</b>")
 
 
@@ -526,6 +632,12 @@ async def cmd_set_remind(message: Message, command: CommandObject):
     ensure_chat(message.chat.id)
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("UPDATE chats SET remind_hours = ? WHERE chat_id = ?", (hours, message.chat.id))
+    logger.info(
+        "Изменён интервал напоминания | chat_id=%s | by user_id=%s | remind_hours=%s",
+        message.chat.id,
+        message.from_user.id,
+        hours,
+    )
     await message.answer(f"🔔 Напоминание будет приходить за <b>{hours} ч.</b> до дедлайна.")
 
 
@@ -560,6 +672,13 @@ async def cmd_set_score(message: Message, command: CommandObject):
             "UPDATE chats SET our_score = ?, their_score = ? WHERE chat_id = ?",
             (our, their, message.chat.id),
         )
+    logger.info(
+        "Счёт установлен вручную | chat_id=%s | by user_id=%s | score=%s:%s",
+        message.chat.id,
+        message.from_user.id,
+        our,
+        their,
+    )
     await message.answer(f"📊 Счёт обновлён: <b>Мы {our} : {their} Лень</b>")
 
 
@@ -571,6 +690,7 @@ async def cmd_reset_score(message: Message):
             "UPDATE chats SET our_score = 0, their_score = 0 WHERE chat_id = ?",
             (message.chat.id,),
         )
+    logger.info("Счёт сброшен до 0:0 | chat_id=%s | by user_id=%s", message.chat.id, message.from_user.id)
     await message.answer("🔄 Счёт сброшен до 0 : 0. Новый матч начался!")
 
 
@@ -580,29 +700,32 @@ async def check_schedules(bot: Bot):
         chat_ids = [row[0] for row in conn.execute("SELECT chat_id FROM chats").fetchall()]
 
     for chat_id in chat_ids:
-        cfg = get_chat_settings(chat_id)
-        now_local = get_local_now(cfg["utc_offset"])
-        d_hour, d_min = cfg["deadline_hour"], cfg["deadline_minute"]
+        try:
+            cfg = get_chat_settings(chat_id)
+            now_local = get_local_now(cfg["utc_offset"])
+            d_hour, d_min = cfg["deadline_hour"], cfg["deadline_minute"]
 
-        # 1. Проверка дедлайна (подведение итогов)
-        if now_local.hour == d_hour and now_local.minute == d_min:
-            ended_round = now_local.strftime("%Y-%m-%d")
-            if cfg["last_tallied_day"] != ended_round:
-                await run_tally(bot, chat_id, ended_round)
+            # 1. Проверка дедлайна (подведение итогов)
+            if now_local.hour == d_hour and now_local.minute == d_min:
+                ended_round = now_local.strftime("%Y-%m-%d")
+                if cfg["last_tallied_day"] != ended_round:
+                    await run_tally(bot, chat_id, ended_round)
 
-        # 2. Проверка времени напоминания
-        next_dl = get_next_deadline(now_local, d_hour, d_min)
-        remind_dt = next_dl - timedelta(hours=cfg["remind_hours"])
-        if (
-            now_local.year == remind_dt.year
-            and now_local.month == remind_dt.month
-            and now_local.day == remind_dt.day
-            and now_local.hour == remind_dt.hour
-            and now_local.minute == remind_dt.minute
-        ):
-            round_key = next_dl.strftime("%Y-%m-%d")
-            if cfg["last_reminded_day"] != round_key:
-                await run_reminder(bot, chat_id, round_key, cfg["remind_hours"])
+            # 2. Проверка времени напоминания
+            next_dl = get_next_deadline(now_local, d_hour, d_min)
+            remind_dt = next_dl - timedelta(hours=cfg["remind_hours"])
+            if (
+                now_local.year == remind_dt.year
+                and now_local.month == remind_dt.month
+                and now_local.day == remind_dt.day
+                and now_local.hour == remind_dt.hour
+                and now_local.minute == remind_dt.minute
+            ):
+                round_key = next_dl.strftime("%Y-%m-%d")
+                if cfg["last_reminded_day"] != round_key:
+                    await run_reminder(bot, chat_id, round_key, cfg["remind_hours"])
+        except Exception:
+            logger.exception("Ошибка планировщика для chat_id=%s", chat_id)
 
 
 async def run_reminder(bot: Bot, chat_id: int, round_key: str, remind_hours: int):
@@ -611,6 +734,7 @@ async def run_reminder(bot: Bot, chat_id: int, round_key: str, remind_hours: int
 
     _, pending, _, _ = get_day_progress(chat_id, round_key)
     if not pending:
+        logger.info("Напоминание пропущено (все отметились) | chat_id=%s | round=%s", chat_id, round_key)
         return
 
     tags = ", ".join(mention(uid, name) for uid, name, _ in pending)
@@ -623,8 +747,14 @@ async def run_reminder(bot: Bot, chat_id: int, round_key: str, remind_hours: int
             f"Ещё ждём отметку от:\n{tags}",
             reply_markup=read_keyboard(),
         )
-    except Exception as e:
-        logging.error(f"Ошибка напоминания для чата {chat_id}: {e}")
+        logger.info(
+            "Отправлено напоминание | chat_id=%s | round=%s | pending_count=%s",
+            chat_id,
+            round_key,
+            len(pending),
+        )
+    except Exception:
+        logger.exception("Ошибка отправки напоминания для chat_id=%s", chat_id)
 
 
 async def run_tally(bot: Bot, chat_id: int, ended_round: str):
@@ -633,10 +763,12 @@ async def run_tally(bot: Bot, chat_id: int, ended_round: str):
 
     done, pending, _, (our, their) = get_day_progress(chat_id, ended_round)
     if not done and not pending:
-        return  # Все заморожены или никого нет в клубе
+        logger.info("Итоги пропущены (нет активных участников) | chat_id=%s | round=%s", chat_id, ended_round)
+        return
 
     if not pending:
         our += 1
+        outcome = "OUR_GOAL"
         text = (
             f"⚽️ <b>ГООООЛ! Мы забили!</b>\n"
             f"Вся активная команда прочитала свои 10 минут. Красавцы!\n\n"
@@ -644,6 +776,7 @@ async def run_tally(bot: Bot, chat_id: int, ended_round: str):
         )
     else:
         their += 1
+        outcome = "THEIR_GOAL"
         missed = ", ".join(html.escape(name) for _, name, _ in pending)
         text = (
             f"🥅 <b>Нам забили гол...</b>\n"
@@ -657,24 +790,45 @@ async def run_tally(bot: Bot, chat_id: int, ended_round: str):
             (our, their, chat_id),
         )
 
+    logger.info(
+        "Подведены итоги дня | chat_id=%s | round=%s | outcome=%s | score=%s:%s | done=%s | missed=%s",
+        chat_id,
+        ended_round,
+        outcome,
+        our,
+        their,
+        len(done),
+        len(pending),
+    )
+
     try:
         await bot.send_message(chat_id, text, reply_markup=read_keyboard())
-    except Exception as e:
-        logging.error(f"Ошибка подведения итогов для чата {chat_id}: {e}")
+    except Exception:
+        logger.exception("Ошибка отправки итогов дня для chat_id=%s", chat_id)
 
 
 # --- ЗАПУСК ---
 async def main():
+    logger.info("Запуск Reading Club Bot (log_file=%s, log_level=%s)", LOG_FILE, LOG_LEVEL)
     init_db()
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 
     scheduler = AsyncIOScheduler()
     scheduler.add_job(check_schedules, IntervalTrigger(minutes=1), args=[bot])
     scheduler.start()
+    logger.info("Планировщик запущен (интервал проверки: 1 мин.)")
 
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot)
+    finally:
+        scheduler.shutdown(wait=False)
+        await bot.session.close()
+        logger.info("Бот остановлен")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        logger.info("Получен сигнал завершения работы")
